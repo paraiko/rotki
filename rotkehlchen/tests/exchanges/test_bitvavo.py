@@ -1,3 +1,4 @@
+import json
 from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import call, patch
 
@@ -19,6 +20,8 @@ from rotkehlchen.exchanges.bitvavo import (
     HISTORY_MAX_ITEMS,
     HISTORY_OVERLAP_MS,
     Bitvavo,
+    deserialize_bitvavo_amount,
+    deserialize_bitvavo_quote_amount,
     deserialize_bitvavo_timestamp,
 )
 from rotkehlchen.exchanges.exchange import HistoryEventQueue
@@ -340,6 +343,57 @@ def test_deserialize_timestamp(value: str, expected: int) -> None:
 def test_deserialize_timestamp_invalid(value: object) -> None:
     with pytest.raises(DeserializationError):
         deserialize_bitvavo_timestamp(value)
+
+
+@pytest.mark.parametrize(('value', 'expected'), [
+    # amounts as Bitvavo sends them, evaluated in binary doubles
+    ('38274.064536729995', '38274.06453673'),  # 48931 x 0.78220483
+    ('1466.4946862000002', '1466.4946862'),  # 29140 x 0.05032583
+    ('7138.590468349999', '7138.59046835'),  # 12265 x 0.58202939
+    ('54.909279999999995', '54.90928'),  # 54.91 - 0.00072
+    ('31.643069999999998', '31.64307'),  # 31.644 - 0.00093
+    ('0.18740077500000002', '0.187400775'),  # a 0.25% fee on 74.96031
+])
+def test_deserialize_amount_removes_float_noise(value: str, expected: str) -> None:
+    assert deserialize_bitvavo_amount(value) == FVal(expected)
+
+
+@pytest.mark.parametrize('value', [
+    '99.996984',
+    '0.00000123',
+    '100',
+    '12345678.12345674',  # a large quantity with 8 decimals
+    '99.99994040406796',  # 0.0711316 x 1405.8441031, held exactly by a double
+    '100.00000533757975',  # 0.055471 x 1802.74387225, held exactly by a double
+    '1.00000000000000011',  # more digits than any double prints, so no float noise
+])
+def test_deserialize_amount_keeps_exact_amounts(value: str) -> None:
+    """Rounding every amount of 16 or more digits to 15 would change these real values."""
+    assert deserialize_bitvavo_amount(value) == FVal(value)
+
+
+@pytest.mark.parametrize(('value', 'price', 'base_amount', 'expected'), [
+    ('1466.4946862000002', '29140', '0.05032583', '1466.4946862'),
+    # meant with 16 digits, which deserialize_bitvavo_amount cannot tell from float noise
+    ('1.5870230279958382', '0.0086414', '183.65346217', '1.587023027995838'),
+    ('1.9741415345725581', '0.0083434', '236.61115787', '1.974141534572558'),
+    # exact and held by a double, but within 2 ULPs of its 15 digit rounding
+    ('33.72019554195708', '95.753514', '0.35215622', '33.72019554195708'),
+    # without a price, or far from the product as after fills at several prices
+    ('1466.4946862000002', None, '0.05032583', '1466.4946862'),
+    ('1466.4946862000002', '29141', '0.05032583', '1466.4946862'),
+])
+def test_deserialize_quote_amount(
+        value: str,
+        price: str | None,
+        base_amount: str,
+        expected: str,
+) -> None:
+    assert deserialize_bitvavo_quote_amount(
+        value=value,
+        price=price,
+        base_amount=FVal(base_amount),
+    ) == FVal(expected)
 
 
 def group_id(unique_id: str) -> str:
@@ -1029,3 +1083,155 @@ def test_ledger_row_with_an_unparsable_value_is_reported(
     (error,) = consume_errors(bitvavo_exchange.msg_aggregator)
     assert error.startswith('Failed to deserialize a Bitvavo history entry: ')
     assert expected_in_error in error
+
+
+def test_history_amounts_carry_no_float_noise(bitvavo_exchange: Bitvavo) -> None:
+    """Bitvavo sends amounts it computed in binary doubles as JSON strings with the float
+    noise in them. Every amount and fee a row type reads is stored as the decimal meant,
+    so that spending a balance in full does not leave negative dust. A trade's quote amount
+    is the exact price times base amount, also when that has 16 or 17 digits.
+    """
+    page = {'items': [
+        {  # a buy as Bitvavo sends it: 48931 EUR x 0.78220483 BTC evaluated in a double
+            'transactionId': 'noisy-buy', 'executedAt': '2025-05-12T09:15:42.123Z',
+            'type': 'buy', 'priceCurrency': 'EUR', 'priceAmount': '48931',
+            'sentCurrency': 'EUR', 'sentAmount': '38274.064536729995',
+            'receivedCurrency': 'BTC', 'receivedAmount': '0.78220483',
+            'feesCurrency': 'EUR', 'feesAmount': '95.68516134182501', 'address': None,
+        }, {
+            'transactionId': 'noisy-sell', 'executedAt': '2025-05-13T12:00:00.000Z',
+            'type': 'sell', 'priceCurrency': 'EUR', 'priceAmount': '29140',
+            'sentCurrency': 'BTC', 'sentAmount': '0.05032583',
+            'receivedCurrency': 'EUR', 'receivedAmount': '1466.4946862000002',
+            'feesCurrency': 'EUR', 'feesAmount': '3.6662367154999997', 'address': None,
+        }, {  # the quote meant has 16 digits
+            'transactionId': 'noisy-long-buy', 'executedAt': '2025-05-14T08:00:00.000Z',
+            'type': 'buy', 'priceCurrency': 'EUR', 'priceAmount': '0.0086414',
+            'sentCurrency': 'EUR', 'sentAmount': '1.5870230279958382',
+            'receivedCurrency': 'LINK', 'receivedAmount': '183.65346217',
+            'feesCurrency': 'EUR', 'feesAmount': '0.003967557', 'address': None,
+        }, {  # an exact quote of 16 digits that a double holds
+            'transactionId': 'exact-long-sell', 'executedAt': '2025-05-15T10:00:00.000Z',
+            'type': 'sell', 'priceCurrency': 'EUR', 'priceAmount': '95.753514',
+            'sentCurrency': 'ETC', 'sentAmount': '0.35215622',
+            'receivedCurrency': 'EUR', 'receivedAmount': '33.72019554195708',
+            'feesCurrency': 'EUR', 'feesAmount': '0.08430049', 'address': None,
+        }, {
+            'transactionId': 'noisy-withdrawal', 'executedAt': '2025-05-16T11:00:00.000Z',
+            'type': 'withdrawal', 'sentCurrency': 'USDC', 'sentAmount': '54.909279999999995',
+            'address': None,
+        }, {
+            'transactionId': 'noisy-correction', 'executedAt': '2025-05-17T13:30:00.000Z',
+            'type': 'manually_assigned',
+            'receivedCurrency': 'EUR', 'receivedAmount': '7138.590468349999',
+        }, {
+            'transactionId': 'noisy-loan', 'executedAt': '2025-05-18T14:45:00.000Z',
+            'type': 'loan', 'sentCurrency': 'EUR', 'sentAmount': '31.643069999999998',
+        },
+    ], 'currentPage': 1, 'totalPages': 1, 'maxItems': HISTORY_MAX_ITEMS}
+    with patch.object(
+        bitvavo_exchange.session,
+        'get',
+        return_value=MockResponse(200, json.dumps(page)),
+    ):
+        events, _ = bitvavo_exchange.query_online_history_events(
+            start_ts=Timestamp(1700000000),
+            end_ts=Timestamp(1800000000),
+        )
+
+    a_eur, a_btc, a_link, a_etc, a_usdc = (
+        a.resolve_to_asset_with_oracles() for a in (A_EUR, A_BTC, A_LINK, A_ETC, A_USDC)
+    )
+    assert events == [
+        *create_swap_events_multi_fee(
+            timestamp=TimestampMS(1747041342123),
+            location=LOCATION_BITVAVO,
+            spend=AssetAmount(asset=a_eur, amount=FVal('38274.06453673')),
+            receive=AssetAmount(asset=a_btc, amount=FVal('0.78220483')),
+            fees=[(AssetAmount(asset=a_eur, amount=FVal('95.685161341825')), None, None)],
+            location_label='bitvavo',
+            group_identifier=group_id('noisy-buy'),
+        ),
+        *create_swap_events_multi_fee(
+            timestamp=TimestampMS(1747137600000),
+            location=LOCATION_BITVAVO,
+            spend=AssetAmount(asset=a_btc, amount=FVal('0.05032583')),
+            receive=AssetAmount(asset=a_eur, amount=FVal('1466.4946862')),
+            fees=[(AssetAmount(asset=a_eur, amount=FVal('3.6662367155')), None, None)],
+            location_label='bitvavo',
+            group_identifier=group_id('noisy-sell'),
+        ),
+        *create_swap_events_multi_fee(
+            timestamp=TimestampMS(1747209600000),
+            location=LOCATION_BITVAVO,
+            spend=AssetAmount(asset=a_eur, amount=FVal('1.587023027995838')),
+            receive=AssetAmount(asset=a_link, amount=FVal('183.65346217')),
+            fees=[(AssetAmount(asset=a_eur, amount=FVal('0.003967557')), None, None)],
+            location_label='bitvavo',
+            group_identifier=group_id('noisy-long-buy'),
+        ),
+        *create_swap_events_multi_fee(
+            timestamp=TimestampMS(1747303200000),
+            location=LOCATION_BITVAVO,
+            spend=AssetAmount(asset=a_etc, amount=FVal('0.35215622')),
+            receive=AssetAmount(asset=a_eur, amount=FVal('33.72019554195708')),
+            fees=[(AssetAmount(asset=a_eur, amount=FVal('0.08430049')), None, None)],
+            location_label='bitvavo',
+            group_identifier=group_id('exact-long-sell'),
+        ),
+        *create_asset_movement_with_fee(
+            timestamp=TimestampMS(1747393200000),
+            location=LOCATION_BITVAVO,
+            location_label='bitvavo',
+            event_subtype=HistoryEventSubType.SPEND,
+            asset=a_usdc,
+            amount=FVal('54.90928'),
+            unique_id='noisy-withdrawal',
+        ),
+        HistoryEvent(
+            group_identifier=group_id('noisy-correction'),
+            sequence_index=0,
+            timestamp=TimestampMS(1747488600000),
+            location=LOCATION_BITVAVO,
+            location_label='bitvavo',
+            asset=a_eur,
+            amount=FVal('7138.59046835'),
+            event_type=HistoryEventType.ADJUSTMENT,
+            event_subtype=HistoryEventSubType.RECEIVE,
+            notes='Balance correction of 7138.59046835 EUR at Bitvavo',
+        ),
+        HistoryEvent(
+            group_identifier=group_id('noisy-loan'),
+            sequence_index=0,
+            timestamp=TimestampMS(1747579500000),
+            location=LOCATION_BITVAVO,
+            location_label='bitvavo',
+            asset=a_eur,
+            amount=FVal('31.64307'),
+            event_type=HistoryEventType.INFORMATIONAL,
+            event_subtype=HistoryEventSubType.NONE,
+            notes='Bitvavo loan entry that sent 31.64307 EUR',
+        ),
+    ]
+    assert consume_warnings(bitvavo_exchange.msg_aggregator) == [unhandled_types_warning('loan')]
+    assert consume_errors(bitvavo_exchange.msg_aggregator) == []
+
+
+@pytest.mark.parametrize('should_mock_current_price_queries', [True])
+def test_balance_amounts_carry_no_float_noise(bitvavo_exchange: Bitvavo) -> None:
+    responses = {
+        '/balance': [{'symbol': 'EUR', 'available': '54.909279999999995', 'inOrder': '0'}],
+        '/stakingBalance': [{'symbol': 'HYPE', 'amount': '31.643069999999998'}],
+    }
+    with patch.object(
+        bitvavo_exchange,
+        '_api_query',
+        side_effect=lambda endpoint: responses[endpoint],
+    ):
+        balances, msg, _ = bitvavo_exchange.query_balances()
+
+    assert msg == ''
+    assert balances == {
+        A_EUR: Balance(amount=FVal('54.90928'), value=FVal('82.36392')),
+        Asset('HYPE'): Balance(amount=FVal('31.64307'), value=FVal('47.464605')),
+    }

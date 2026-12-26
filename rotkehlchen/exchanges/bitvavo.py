@@ -1,7 +1,9 @@
 import datetime
 import logging
+import math
 import urllib.parse
 from collections import defaultdict
+from decimal import Context, Decimal
 from http import HTTPStatus
 from itertools import chain
 from json.decoder import JSONDecodeError
@@ -36,7 +38,7 @@ from rotkehlchen.history.events.structures.types import HistoryEventSubType, His
 from rotkehlchen.history.events.utils import create_group_identifier_from_unique_id
 from rotkehlchen.locations.constants import LOCATION_BITVAVO
 from rotkehlchen.logging import RotkehlchenLogsAdapter
-from rotkehlchen.serialization.deserialize import deserialize_fval, deserialize_fval_or_zero
+from rotkehlchen.serialization.deserialize import deserialize_fval
 from rotkehlchen.types import (
     ApiKey,
     ApiSecret,
@@ -99,6 +101,14 @@ ADJUSTMENT_LEDGER_TYPES: Final = {
 # Row types that move the user's own funds into or out of this account without a blockchain
 # transaction: transfers between Bitvavo accounts, and balances brought over from LiteBit.
 TRANSFER_LEDGER_TYPES: Final = frozenset({'internal_transfer', 'external_transferred_funds'})
+# Every decimal of up to this many significant digits survives a round trip through a binary
+# double (DBL_DIG), so an amount Bitvavo meant with at most this many digits is recoverable.
+DOUBLE_EXACT_DIGITS: Final = 15
+# The shortest string that identifies a double never needs more significant digits than this.
+DOUBLE_REPR_MAX_DIGITS: Final = 17
+# How far Bitvavo's double arithmetic moves an amount from the double nearest to it, in units
+# in the last place. A price times quantity product, or a sum of a few of them, stays within it.
+FLOAT_NOISE_MAX_ULPS: Final = 2
 
 
 def deserialize_bitvavo_timestamp(value: Any) -> TimestampMS:
@@ -116,6 +126,59 @@ def deserialize_bitvavo_timestamp(value: Any) -> TimestampMS:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=datetime.UTC)
     return TimestampMS((parsed - datetime.datetime(1970, 1, 1, tzinfo=datetime.UTC)) // datetime.timedelta(milliseconds=1))  # noqa: E501
+
+
+def deserialize_bitvavo_amount(value: Any) -> FVal:
+    """Deserialize a Bitvavo amount, without the binary floating point noise it may carry.
+
+    Bitvavo computes amounts such as a withdrawal net of its fee in binary doubles and sends
+    the shortest string of the result, so 54.91 minus a fee of 0.00072 arrives as
+    54.909279999999995 instead of 54.90928. Kept verbatim, such amounts leave dust that
+    turns a balance negative when the asset is spent in full.
+
+    A noisy string has 16 or 17 significant digits and lies within a couple of units in the
+    last place of the double of its rounding to 15 digits, which is the amount Bitvavo meant.
+    Rounding every longer amount to 15 digits would not do: the exact product of a price with
+    7 decimals and a quantity with 8 often has 16 or more digits, and a double can carry many
+    of them exactly. Such an amount usually lies farther than that from its 15 digit rounding,
+    so it is kept as sent. An amount meant with 16 or 17 digits cannot be told from float
+    noise this way, which is why trades use deserialize_bitvavo_quote_amount for the quote side.
+
+    May raise DeserializationError.
+    """
+    amount = deserialize_fval(value)
+    digits = len(amount.num.normalize().as_tuple().digits)
+    if digits <= DOUBLE_EXACT_DIGITS or digits > DOUBLE_REPR_MAX_DIGITS:
+        return amount
+
+    rounded = Context(prec=DOUBLE_EXACT_DIGITS).plus(amount.num)
+    double = float(amount.num)
+    if abs(float(rounded) - double) > FLOAT_NOISE_MAX_ULPS * math.ulp(double):
+        return amount
+
+    return FVal(rounded.normalize())
+
+
+def deserialize_bitvavo_quote_amount(value: Any, price: Any, base_amount: FVal) -> FVal:
+    """Deserialize the quote currency amount of a Bitvavo trade.
+
+    Bitvavo computes it as the price times the base amount in a binary double, so a buy of
+    0.05032583 BTC at 29140 EUR arrives as 1466.4946862000002 EUR. When the double of the sent
+    string lies within FLOAT_NOISE_MAX_ULPS of the exact product, that product is the amount
+    meant. This recovers noisy amounts meant with 16 or 17 digits, which
+    deserialize_bitvavo_amount has to keep, and keeps exact amounts of that length which it
+    would round. Without a price, or farther from the product, the amount goes through
+    deserialize_bitvavo_amount.
+
+    May raise DeserializationError.
+    """
+    if price is not None:
+        product = deserialize_fval(price).num * base_amount.num
+        double = float(deserialize_fval(value).num)
+        if abs(Decimal(double) - product) <= FLOAT_NOISE_MAX_ULPS * Decimal(math.ulp(double)):
+            return FVal(product.normalize())
+
+    return deserialize_bitvavo_amount(value)
 
 
 class Bitvavo(ExchangeInterface, SignatureGeneratorMixin):
@@ -297,7 +360,7 @@ class Bitvavo(ExchangeInterface, SignatureGeneratorMixin):
                     raise DeserializationError(f'Unexpected Bitvavo balance entry {balance}')
 
                 if (amount := sum(
-                    (deserialize_fval(balance[key]) for key in amount_keys),
+                    (deserialize_bitvavo_amount(balance[key]) for key in amount_keys),
                     start=ZERO,
                 )) == ZERO:
                     continue
@@ -330,7 +393,10 @@ class Bitvavo(ExchangeInterface, SignatureGeneratorMixin):
 
         May raise DeserializationError, KeyError, UnknownAsset.
         """
-        if (fee_amount := deserialize_fval_or_zero(entry.get('feesAmount'))) == ZERO:
+        if (
+                (fees_amount := entry.get('feesAmount')) is None or
+                (fee_amount := deserialize_bitvavo_amount(fees_amount)) == ZERO
+        ):
             return None
         return AssetAmount(asset=asset_from_bitvavo(entry['feesCurrency']), amount=fee_amount)
 
@@ -338,20 +404,33 @@ class Bitvavo(ExchangeInterface, SignatureGeneratorMixin):
         """Deserialize a buy or sell ledger row into swap events.
 
         The sent and received amounts are gross: the fee is charged on top of them in the
-        quote currency, so it becomes a separate fee event.
+        quote currency, so it becomes a separate fee event. The side in the price currency is
+        the quote: sent for a buy, received for a sell.
 
         May raise DeserializationError, KeyError, UnknownAsset.
         """
+        sent_amount = deserialize_bitvavo_amount(entry['sentAmount'])
+        received_amount = deserialize_bitvavo_amount(entry['receivedAmount'])
+        if (price_currency := entry.get('priceCurrency')) == entry['sentCurrency']:
+            sent_amount = deserialize_bitvavo_quote_amount(
+                value=entry['sentAmount'],
+                price=entry.get('priceAmount'),
+                base_amount=received_amount,
+            )
+        elif price_currency == entry['receivedCurrency']:
+            received_amount = deserialize_bitvavo_quote_amount(
+                value=entry['receivedAmount'],
+                price=entry.get('priceAmount'),
+                base_amount=sent_amount,
+            )
+
         return create_swap_events_multi_fee(
             timestamp=deserialize_bitvavo_timestamp(entry['executedAt']),
             location=self.location,
-            spend=AssetAmount(
-                asset=asset_from_bitvavo(entry['sentCurrency']),
-                amount=deserialize_fval(entry['sentAmount']),
-            ),
+            spend=AssetAmount(asset=asset_from_bitvavo(entry['sentCurrency']), amount=sent_amount),
             receive=AssetAmount(
                 asset=asset_from_bitvavo(entry['receivedCurrency']),
-                amount=deserialize_fval(entry['receivedAmount']),
+                amount=received_amount,
             ),
             fees=[(fee, None, None)] if (fee := self._ledger_fee(entry)) is not None else None,
             location_label=self.name,
@@ -382,7 +461,7 @@ class Bitvavo(ExchangeInterface, SignatureGeneratorMixin):
                 HistoryEventSubType.RECEIVE if is_deposit else HistoryEventSubType.SPEND
             ),
             asset=asset_from_bitvavo(entry[f'{side}Currency']),
-            amount=deserialize_fval(entry[f'{side}Amount']),
+            amount=deserialize_bitvavo_amount(entry[f'{side}Amount']),
             fee=self._ledger_fee(entry),
             unique_id=entry['transactionId'],
             extra_data=maybe_set_transaction_extra_data(
@@ -403,7 +482,7 @@ class Bitvavo(ExchangeInterface, SignatureGeneratorMixin):
 
         May raise DeserializationError, KeyError, UnknownAsset.
         """
-        amount = deserialize_fval(entry[f'{side}Amount'])
+        amount = deserialize_bitvavo_amount(entry[f'{side}Amount'])
         symbol = entry[f'{side}Currency']
         return HistoryEvent(
             group_identifier=create_group_identifier_from_unique_id(
@@ -449,7 +528,7 @@ class Bitvavo(ExchangeInterface, SignatureGeneratorMixin):
             if entry.get(f'{side}Amount') is None:
                 continue
 
-            amount = deserialize_fval(entry[f'{side}Amount'])
+            amount = deserialize_bitvavo_amount(entry[f'{side}Amount'])
             symbol = entry[f'{side}Currency']
             events.append(HistoryEvent(
                 group_identifier=create_group_identifier_from_unique_id(
